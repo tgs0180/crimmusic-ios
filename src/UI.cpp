@@ -410,6 +410,8 @@ void UI::draw(Player& player, Library& library) {
     for (const std::filesystem::path& song : sync.takeNewLyrics()) lyrics.forget(song);
     SyncState syncState = sync.snapshot().state;
     if (syncState != lastSyncState) {
+        // New songs from the PC: add them to the list.
+        if (syncState == SyncState::Done && sync.snapshot().songsReceived > 0) rescanRequested = true;
         if (!syncOpen && syncState == SyncState::Done) showToast("Sync with PC finished");
         if (!syncOpen && syncState == SyncState::Error) showToast("Sync with PC failed");
         lastSyncState = syncState;
@@ -938,7 +940,7 @@ void UI::drawSync(Area a, bool input) {
 
     // --- what it does
     float y = a.y + 100;
-    const char* lines[] = { "Sends songs the PC doesn't have yet to", "crimmusic on the PC, and copies lyrics", "that are missing on either side." };
+    const char* lines[] = { "Copies songs and lyrics that are missing", "on the phone or on the PC (crimmusic) to", "the other side. Nothing gets replaced." };
     for (const char* line : lines) {
         drawText(dl, fontRegular, 15.0f, a.x + side + 4, y, col(palette::subtle), line);
         y += 21;
@@ -988,10 +990,11 @@ void UI::drawSync(Area a, bool input) {
         auto count = [](int n, const char* one, const char* many) {
             return std::to_string(n) + " " + (n == 1 ? one : many);
         };
-        if (snap.total == 0) centred(fontSemiBold, 16.0f, palette::text, "Everything is already on the PC");
+        if (snap.total == 0) centred(fontSemiBold, 16.0f, palette::text, "Everything is already in sync");
         else {
             centred(fontSemiBold, 16.0f, palette::text, "Sync finished");
             if (snap.songsSent > 0) centred(fontRegular, 15.0f, palette::subtle, "Sent " + count(snap.songsSent, "song", "songs"));
+            if (snap.songsReceived > 0) centred(fontRegular, 15.0f, palette::subtle, "Got " + count(snap.songsReceived, "song", "songs") + " from the PC");
             if (snap.lyricsSent > 0) centred(fontRegular, 15.0f, palette::subtle, "Sent lyrics for " + count(snap.lyricsSent, "song", "songs"));
             if (snap.lyricsReceived > 0) centred(fontRegular, 15.0f, palette::subtle, "Got lyrics for " + count(snap.lyricsReceived, "song", "songs"));
             if (snap.failed > 0) centred(fontRegular, 15.0f, palette::bright, count(snap.failed, "file", "files") + " failed, try again");

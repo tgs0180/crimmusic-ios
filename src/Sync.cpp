@@ -49,7 +49,7 @@ void Sync::fail(const std::string& error) {
 
 // One file to copy, in either direction.
 struct Job {
-    enum Kind { SendSong, SendLyrics, GetLyrics } kind;
+    enum Kind { SendSong, SendLyrics, GetSong, GetLyrics } kind;
     std::string name;                // file name, the same on both sides
     std::filesystem::path phoneFile; // where it is / will be on the phone
     std::filesystem::path song;      // the song on the phone it belongs to
@@ -59,6 +59,29 @@ static bool isType(const std::string& name, const char* extension) {
     std::string lower = toLower(name);
     std::string ext = extension;
     return lower.size() > ext.size() && lower.compare(lower.size() - ext.size(), ext.size(), ext) == 0;
+}
+
+// Downloads one file from the PC into the phone's music folder. It's written
+// to a hidden ".part" file first and renamed when complete, so the library
+// never sees half a song. Never replaces a file that's already there.
+static bool download(const std::string& server, const std::string& name, const std::filesystem::path& target, int timeout) {
+    std::error_code error;
+    if (std::filesystem::exists(target, error)) return false;
+    std::string data;
+    if (platform::httpGet(server + "/file", { {"name", name} }, data, timeout) != 200) return false;
+    std::filesystem::path partial = target.parent_path() / ("." + name + ".part");
+    {
+        std::ofstream out(partial, std::ios::binary);
+        out.write(data.data(), static_cast<std::streamsize>(data.size()));
+        if (!out) {
+            out.close();
+            std::filesystem::remove(partial, error);
+            return false;
+        }
+    }
+    std::filesystem::rename(partial, target, error);
+    if (error) std::filesystem::remove(partial, error);
+    return !error;
 }
 
 static std::string stemOf(const std::string& name) {
@@ -75,7 +98,12 @@ void Sync::worker(std::string server) {
 
     std::set<std::string> pc;
     try {
-        for (const nlohmann::json& entry : nlohmann::json::parse(body)) pc.insert(entry.value("name", ""));
+        for (const nlohmann::json& entry : nlohmann::json::parse(body)) {
+            std::string name = entry.value("name", "");
+            // Only plain file names: nothing that could point outside the music folder.
+            bool plain = !name.empty() && name[0] != '.' && name.find('/') == std::string::npos && name.find('\\') == std::string::npos;
+            if (plain && (isType(name, ".mp3") || isType(name, ".lrc"))) pc.insert(name);
+        }
     }
     catch (const std::exception&) {
         return fail("The server sent something strange");
@@ -102,6 +130,13 @@ void Sync::worker(std::string server) {
         if (phoneLrc && !pcLrc) jobs.push_back(Job{Job::SendLyrics, lrc, folder / lrc, folder / name});
         if (!phoneLrc && pcLrc) jobs.push_back(Job{Job::GetLyrics, lrc, folder / lrc, folder / name});
     }
+    // Songs only the PC has come to the phone, with their lyrics.
+    for (const std::string& name : pc) {
+        if (!isType(name, ".mp3") || phone.count(name) != 0) continue;
+        std::string lrc = stemOf(name) + ".lrc";
+        jobs.push_back(Job{Job::GetSong, name, folder / name, folder / name});
+        if (pc.count(lrc) != 0 && phone.count(lrc) == 0) jobs.push_back(Job{Job::GetLyrics, lrc, folder / lrc, folder / name});
+    }
 
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -117,13 +152,9 @@ void Sync::worker(std::string server) {
         }
         bool ok = false;
         std::string answer;
-        if (job.kind == Job::GetLyrics) {
-            ok = platform::httpGet(server + "/file", { {"name", job.name} }, answer, 30) == 200;
-            if (ok) {
-                std::ofstream out(job.phoneFile, std::ios::binary);
-                out.write(answer.data(), static_cast<std::streamsize>(answer.size()));
-                ok = static_cast<bool>(out);
-            }
+        if (job.kind == Job::GetSong || job.kind == Job::GetLyrics) {
+            // Songs can be big, so give them plenty of time over Wi-Fi.
+            ok = download(server, job.name, job.phoneFile, job.kind == Job::GetSong ? 300 : 30);
         }
         else {
             // Songs can be big, so give them plenty of time over Wi-Fi.
@@ -137,6 +168,7 @@ void Sync::worker(std::string server) {
         if (!ok) shared.failed++;
         else if (job.kind == Job::SendSong) shared.songsSent++;
         else if (job.kind == Job::SendLyrics) shared.lyricsSent++;
+        else if (job.kind == Job::GetSong) shared.songsReceived++;
         else {
             shared.lyricsReceived++;
             newLyrics.push_back(job.song);

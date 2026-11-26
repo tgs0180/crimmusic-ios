@@ -3,6 +3,7 @@
 // crimmusic's music folder, through crimserver (server/crimserver.py).
 //
 //  - songs the PC doesn't have yet are sent to it (with their .lrc lyrics)
+//  - songs the phone doesn't have yet are copied to the phone (with lyrics)
 //  - lyrics the PC is missing for a song it does have are sent too
 //  - lyrics the PC has but the phone doesn't (like ones made with the desktop
 //    lyrics maker) are copied to the phone
@@ -26,6 +27,7 @@ struct SyncSnapshot {
     int songsSent = 0;       // results, once Done
     int lyricsSent = 0;
     int lyricsReceived = 0;
+    int songsReceived = 0;
     int failed = 0;
     std::string error;       // when state is Error
 };
