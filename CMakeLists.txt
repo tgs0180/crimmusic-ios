@@ -69,6 +69,7 @@ set(APP_SOURCES
     src/CoverCache.cpp
     src/Lyrics.cpp
     src/Online.cpp
+    src/Sync.cpp
     src/miniaudio.cpp
     src/stb_impl.cpp)
 

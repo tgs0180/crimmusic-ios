@@ -7,6 +7,13 @@ on the PC) to do it:
     GET /search?q=<text>&source=soundcloud|youtube  -> JSON list of tracks
     GET /download?url=<track page>                  -> the song as an MP3
 
+And to sync the phone with desktop crimmusic's music folder:
+
+    GET  /library                 -> JSON list of the .mp3/.lrc files in it
+    GET  /file?name=<file name>   -> one of those files
+    POST /upload?name=<file name> -> saves the request body as a new file
+                                     (never replaces a file that's already there)
+
 Run it with:  python3 server/crimserver.py        (default port 8765)
 Only uses the Python standard library, plus the yt-dlp and ffmpeg programs.
 Anyone on your home network can use it while it runs.
@@ -20,6 +27,37 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
+SYNC_TYPES = (".mp3", ".lrc")
+MAX_UPLOAD = 300 * 1024 * 1024  # 300 MB, far more than any song
+
+
+def music_folder():
+    """The folder desktop crimmusic uses (read every time, in case it changed)."""
+    settings = Path.home() / ".config" / "crimmusic" / "settings.txt"
+    try:
+        for line in settings.read_text().splitlines():
+            if line.startswith("folder="):
+                return Path(line[len("folder="):])
+    except OSError:
+        pass
+    return Path.home() / "Music"
+
+
+def sync_path(name):
+    """The file for a name the phone sent, or None if the name isn't safe.
+    Only plain .mp3/.lrc names, so the phone can't touch anything else."""
+    if (not name or "/" in name or "\\" in name or "\0" in name or name.startswith(".")
+            or not name.lower().endswith(SYNC_TYPES)):
+        return None
+    return music_folder() / name
+
+
+def library():
+    files = []
+    for entry in music_folder().iterdir():
+        if entry.is_file() and entry.name.lower().endswith(SYNC_TYPES) and not entry.name.startswith("."):
+            files.append({"name": entry.name, "size": entry.stat().st_size})
+    return files
 
 
 def search(query, source):
@@ -82,9 +120,44 @@ class Handler(BaseHTTPRequestHandler):
                 if not url.startswith(("https://", "http://")):
                     return self.send_error_text(400, "bad url")
                 self.send(200, download(url), "audio/mpeg")
+            elif address.path == "/library":
+                self.send(200, json.dumps(library()).encode(), "application/json")
+            elif address.path == "/file":
+                path = sync_path(params.get("name", ""))
+                if path is None or not path.is_file():
+                    return self.send_error_text(404, "no such file")
+                self.send(200, path.read_bytes(), "application/octet-stream")
             else:
                 self.send_error_text(404, "not found")
         except Exception as error:  # report the problem to the phone instead of crashing
+            print("error:", error, file=sys.stderr)
+            self.send_error_text(500, str(error)[-300:])
+
+    def do_POST(self):
+        address = urlparse(self.path)
+        params = {key: values[0] for key, values in parse_qs(address.query).items()}
+        try:
+            if address.path != "/upload":
+                return self.send_error_text(404, "not found")
+            path = sync_path(params.get("name", ""))
+            length = int(self.headers.get("Content-Length") or -1)
+            if path is None:
+                return self.send_error_text(400, "bad name")
+            if length < 0 or length > MAX_UPLOAD:
+                return self.send_error_text(400, "bad size")
+            data = self.rfile.read(length)
+            if len(data) != length:
+                return self.send_error_text(400, "upload was cut off")
+            if path.exists():
+                return self.send_error_text(409, "already there")
+            # Write to a hidden temporary file first and rename it when it's
+            # complete, so crimmusic never sees half a song.
+            partial = path.with_name("." + path.name + ".part")
+            partial.write_bytes(data)
+            partial.rename(path)
+            print("synced:", path.name)
+            self.send(200, b"ok", "text/plain")
+        except Exception as error:
             print("error:", error, file=sys.stderr)
             self.send_error_text(500, str(error)[-300:])
 

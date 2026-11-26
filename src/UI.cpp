@@ -138,6 +138,27 @@ namespace icon {
         dl->AddPolyline(bottom, 3, c, 0, w);
     }
 
+    // Two arrows going round in a circle, for "sync".
+    static void sync(ImDrawList* dl, float cx, float cy, float size, ImU32 c) {
+        Grid g{cx, cy, size / 24.0f};
+        float s = size / 24.0f;
+        float w = std::max(1.5f, size * 0.085f);
+        const float pi = 3.14159265f;
+        ImVec2 centre = g(12, 12);
+        // Each arrow is half a circle (top one, then bottom one) with a point at its end.
+        for (float start : { pi * 1.05f, pi * 0.05f }) {
+            float end = start + pi * 0.8f;
+            dl->PathArcTo(centre, 8 * s, start, end);
+            dl->PathStroke(c, 0, w);
+            ImVec2 tip(centre.x + std::cos(end) * 8 * s, centre.y + std::sin(end) * 8 * s);
+            ImVec2 along(-std::sin(end), std::cos(end));   // the way the circle goes at the end
+            ImVec2 across(std::cos(end), std::sin(end));
+            dl->AddTriangleFilled(ImVec2(tip.x + along.x * 3.5f * s, tip.y + along.y * 3.5f * s),
+                                  ImVec2(tip.x - along.x * s + across.x * 3.5f * s, tip.y - along.y * s + across.y * 3.5f * s),
+                                  ImVec2(tip.x - along.x * s - across.x * 3.5f * s, tip.y - along.y * s - across.y * 3.5f * s), c);
+        }
+    }
+
     static void plus(ImDrawList* dl, float cx, float cy, float size, ImU32 c) {
         Grid g{cx, cy, size / 24.0f};
         float w = std::max(2.0f, size * 0.1f);
@@ -385,6 +406,15 @@ void UI::draw(Player& player, Library& library) {
         showToast(fitText(fontSemiBold, 15.0f, "Downloaded " + downloaded, 300.0f));
     }
 
+    // Lyrics copied from the PC: forget what we knew, so the new .lrc is read.
+    for (const std::filesystem::path& song : sync.takeNewLyrics()) lyrics.forget(song);
+    SyncState syncState = sync.snapshot().state;
+    if (syncState != lastSyncState) {
+        if (!syncOpen && syncState == SyncState::Done) showToast("Sync with PC finished");
+        if (!syncOpen && syncState == SyncState::Error) showToast("Sync with PC failed");
+        lastSyncState = syncState;
+    }
+
     ImGui_ImplSDLRenderer3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
 
@@ -463,6 +493,10 @@ void UI::drawLibrary(Player& player, Library& library, Area content, float botto
     drawHeader(library, Area{ content.x, content.y, content.w, headerHeight }, input);
     Area list{ content.x, content.y + headerHeight, content.w, bottom - (content.y + headerHeight) };
 
+    if (syncOpen) {
+        drawSync(list, input);
+        return;
+    }
     if (onlineOpen) {
         drawOnline(list, input);
         return;
@@ -496,6 +530,21 @@ void UI::drawHeader(Library& library, Area a, bool input) {
     icon::plus(dl, bx, by, 22.0f, col(palette::text));
     if (input && tapped(importButton)) platform::showImportPicker(window);
 
+    // Sync button, left of the import button (spins while a sync is running)
+    float sx = bx - r * 2 - 14;
+    Area syncButton{ sx - r - 6, by - r - 6, (r + 6) * 2, (r + 6) * 2 };
+    bool syncHeld = input && touch.down && syncButton.contains(touch.startX, touch.startY) && !touch.moved;
+    dl->AddCircleFilled(ImVec2(sx, by), r, col(syncHeld || syncOpen ? palette::overlay : palette::surface));
+    if (sync.busy()) icon::spinner(dl, sx, by, 22.0f, col(palette::crimson));
+    else icon::sync(dl, sx, by, 22.0f, col(palette::crimson));
+    if (input && tapped(syncButton)) {
+        syncOpen = !syncOpen;
+        onlineOpen = false;
+        online.clear();
+        scroll = 0.0f;
+        scrollVelocity = 0.0f;
+    }
+
     // Search field: a real ImGui text box (so the keyboard works) on top of a drawn background.
     Area field{ a.x + 16, a.y + 58, a.w - 32, 40 };
     dl->AddRectFilled(ImVec2(field.x, field.y), ImVec2(field.x + field.w, field.y + field.h), col(palette::surface), 12.0f);
@@ -514,6 +563,7 @@ void UI::drawHeader(Library& library, Area a, bool input) {
             onlineOpen && searchText[0] != '\0') {
             startOnlineSearch(online.snapshot().source);
         }
+        if (ImGui::IsItemActivated()) syncOpen = false;
         ImGui::PopStyleColor();
         ImGui::PopFont();
     }
@@ -758,36 +808,7 @@ void UI::drawOnline(Area a, bool input) {
         return;
     }
 
-    // --- server address (where crimserver runs on the PC)
-    if (!serverTextLoaded) {
-        std::snprintf(serverText, sizeof(serverText), "%s", online.server().c_str());
-        serverTextLoaded = true;
-    }
-    Area field{ a.x + side, a.y + 44, a.w - side * 2, 36 };
-    dl->AddRectFilled(ImVec2(field.x, field.y), ImVec2(field.x + field.w, field.y + field.h), col(palette::surface), 10.0f);
-    drawText(dl, fontSemiBold, 14.0f, field.x + 12, field.y + 9, col(palette::subtle), "Server");
-    float textX = field.x + 70;
-    float textW = field.w - 70 - 10;
-    if (input) {
-        ImGui::PushFont(fontRegular, 15.0f);
-        ImGui::SetCursorScreenPos(ImVec2(textX, field.y + (field.h - ImGui::GetFrameHeight()) / 2));
-        ImGui::SetNextItemWidth(textW);
-        ImGui::PushStyleColor(ImGuiCol_TextDisabled, hexColor(palette::muted));
-        ImGui::InputTextWithHint("##server", "192.168.1.20:8765", serverText, sizeof(serverText));
-        // Save it once you're done typing, and search again with the new address.
-        if (ImGui::IsItemDeactivatedAfterEdit()) {
-            online.setServer(serverText);
-            std::snprintf(serverText, sizeof(serverText), "%s", online.server().c_str());
-            startOnlineSearch(snap.source);
-        }
-        ImGui::PopStyleColor();
-        ImGui::PopFont();
-    }
-    else {
-        bool empty = serverText[0] == '\0';
-        drawText(dl, fontRegular, 15.0f, textX, field.y + 9, col(empty ? palette::muted : palette::text),
-                 fitText(fontRegular, 15.0f, empty ? "192.168.1.20:8765" : serverText, textW).c_str());
-    }
+    if (drawServerField(Area{ a.x + side, a.y + 44, a.w - side * 2, 36 }, input)) startOnlineSearch(snap.source);
 
     Area list{ a.x, a.y + 88, a.w, a.h - 88 };
     float cx = list.x + list.w / 2;
@@ -855,6 +876,127 @@ void UI::drawOnline(Area a, bool input) {
         }
     }
     dl->PopClipRect();
+}
+
+// The address of crimserver on the PC. Shared by the online search and the
+// sync screen. Returns true when it was just changed (and saved).
+bool UI::drawServerField(Area field, bool input) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (!serverTextLoaded) {
+        std::snprintf(serverText, sizeof(serverText), "%s", online.server().c_str());
+        serverTextLoaded = true;
+    }
+    dl->AddRectFilled(ImVec2(field.x, field.y), ImVec2(field.x + field.w, field.y + field.h), col(palette::surface), 10.0f);
+    drawText(dl, fontSemiBold, 14.0f, field.x + 12, field.y + 9, col(palette::subtle), "Server");
+    float textX = field.x + 70;
+    float textW = field.w - 70 - 10;
+    bool changed = false;
+    if (input) {
+        ImGui::PushFont(fontRegular, 15.0f);
+        ImGui::SetCursorScreenPos(ImVec2(textX, field.y + (field.h - ImGui::GetFrameHeight()) / 2));
+        ImGui::SetNextItemWidth(textW);
+        ImGui::PushStyleColor(ImGuiCol_TextDisabled, hexColor(palette::muted));
+        ImGui::InputTextWithHint("##server", "192.168.1.20:8765", serverText, sizeof(serverText));
+        // Save it once you're done typing.
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            online.setServer(serverText);
+            std::snprintf(serverText, sizeof(serverText), "%s", online.server().c_str());
+            changed = true;
+        }
+        ImGui::PopStyleColor();
+        ImGui::PopFont();
+    }
+    else {
+        bool empty = serverText[0] == '\0';
+        drawText(dl, fontRegular, 15.0f, textX, field.y + 9, col(empty ? palette::muted : palette::text),
+                 fitText(fontRegular, 15.0f, empty ? "192.168.1.20:8765" : serverText, textW).c_str());
+    }
+    return changed;
+}
+
+// ------------------------------------------------------------------ sync with PC
+void UI::drawSync(Area a, bool input) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    SyncSnapshot snap = sync.snapshot();
+    const float side = 16.0f;
+    float cx = a.x + a.w / 2;
+
+    // --- top bar
+    Area back{ a.x, a.y, 130, 40 };
+    bool backHeld = input && touch.down && !touch.moved && back.contains(touch.startX, touch.startY);
+    ImU32 backColour = col(backHeld ? palette::pink : palette::crimson);
+    icon::chevronLeft(dl, a.x + side + 8, a.y + 20, 22.0f, backColour);
+    drawText(dl, fontSemiBold, 16.0f, a.x + side + 22, a.y + 11, backColour, "Library");
+    const char* title = "Sync with PC";
+    drawText(dl, fontSemiBold, 14.0f, a.x + a.w - side - textWidth(fontSemiBold, 14.0f, title), a.y + 13, col(palette::subtle), title);
+    if (input && tapped(back)) {
+        syncOpen = false;
+        return;
+    }
+
+    drawServerField(Area{ a.x + side, a.y + 44, a.w - side * 2, 36 }, input);
+
+    // --- what it does
+    float y = a.y + 100;
+    const char* lines[] = { "Sends songs the PC doesn't have yet to", "crimmusic on the PC, and copies lyrics", "that are missing on either side." };
+    for (const char* line : lines) {
+        drawText(dl, fontRegular, 15.0f, a.x + side + 4, y, col(palette::subtle), line);
+        y += 21;
+    }
+
+    // --- the button
+    bool busy = snap.state == SyncState::Checking || snap.state == SyncState::Copying;
+    Area button{ a.x + side, y + 14, a.w - side * 2, 48 };
+    bool held = input && !busy && touch.down && !touch.moved && button.contains(touch.startX, touch.startY);
+    dl->AddRectFilled(ImVec2(button.x, button.y), ImVec2(button.x + button.w, button.y + button.h),
+                      col(busy ? palette::surface : held ? palette::bright : palette::crimson), 12.0f);
+    const char* label = busy ? "Syncing..." : "Sync now";
+    float labelW = textWidth(fontSemiBold, 17.0f, label);
+    float groupW = 22 + 8 + labelW;
+    float gx = button.x + (button.w - groupW) / 2;
+    float by = button.y + button.h / 2;
+    ImU32 labelColour = col(busy ? palette::subtle : palette::text);
+    if (busy) icon::spinner(dl, gx + 11, by, 22.0f, labelColour);
+    else icon::sync(dl, gx + 11, by, 22.0f, labelColour);
+    drawText(dl, fontSemiBold, 17.0f, gx + 30, by - 10, labelColour, label);
+    if (input && !busy && tapped(button)) sync.start(online.server());
+
+    // --- progress / result
+    y = button.y + button.h + 28;
+    auto centred = [&](ImFont* font, float size, unsigned int colour, const std::string& text) {
+        std::string shown = fitText(font, size, text, a.w - side * 4);
+        drawText(dl, font, size, cx - textWidth(font, size, shown.c_str()) / 2, y, col(colour), shown.c_str());
+        y += size + 9;
+    };
+    if (snap.state == SyncState::Checking) {
+        centred(fontRegular, 15.0f, palette::subtle, "Looking at the PC's library...");
+    }
+    else if (snap.state == SyncState::Copying) {
+        centred(fontSemiBold, 16.0f, palette::text, "Copying " + std::to_string(snap.done + 1) + " of " + std::to_string(snap.total));
+        centred(fontRegular, 14.0f, palette::subtle, snap.current);
+        Area bar{ a.x + side * 2, y + 6, a.w - side * 4, 6 };
+        float fraction = snap.total > 0 ? static_cast<float>(snap.done) / snap.total : 0.0f;
+        dl->AddRectFilled(ImVec2(bar.x, bar.y), ImVec2(bar.x + bar.w, bar.y + bar.h), col(palette::overlay), 3.0f);
+        dl->AddRectFilled(ImVec2(bar.x, bar.y), ImVec2(bar.x + bar.w * fraction, bar.y + bar.h), col(palette::crimson), 3.0f);
+    }
+    else if (snap.state == SyncState::Error) {
+        centred(fontRegular, 15.0f, palette::bright, snap.error);
+    }
+    else if (snap.state == SyncState::Done) {
+        icon::check(dl, cx, y + 10, 26.0f, col(palette::crimson));
+        y += 32;
+        auto count = [](int n, const char* one, const char* many) {
+            return std::to_string(n) + " " + (n == 1 ? one : many);
+        };
+        if (snap.total == 0) centred(fontSemiBold, 16.0f, palette::text, "Everything is already on the PC");
+        else {
+            centred(fontSemiBold, 16.0f, palette::text, "Sync finished");
+            if (snap.songsSent > 0) centred(fontRegular, 15.0f, palette::subtle, "Sent " + count(snap.songsSent, "song", "songs"));
+            if (snap.lyricsSent > 0) centred(fontRegular, 15.0f, palette::subtle, "Sent lyrics for " + count(snap.lyricsSent, "song", "songs"));
+            if (snap.lyricsReceived > 0) centred(fontRegular, 15.0f, palette::subtle, "Got lyrics for " + count(snap.lyricsReceived, "song", "songs"));
+            if (snap.failed > 0) centred(fontRegular, 15.0f, palette::bright, count(snap.failed, "file", "files") + " failed, try again");
+        }
+    }
 }
 
 void UI::drawMiniPlayer(Player& player, Library& library, Area a, bool input) {

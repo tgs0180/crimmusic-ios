@@ -1,0 +1,57 @@
+#pragma once
+// "Sync with PC": copies songs and lyrics between the phone and desktop
+// crimmusic's music folder, through crimserver (server/crimserver.py).
+//
+//  - songs the PC doesn't have yet are sent to it (with their .lrc lyrics)
+//  - lyrics the PC is missing for a song it does have are sent too
+//  - lyrics the PC has but the phone doesn't (like ones made with the desktop
+//    lyrics maker) are copied to the phone
+//
+// Songs are matched by file name. Nothing that already exists on either side
+// is ever replaced. Like Online, the work happens on a background thread and
+// the UI reads a snapshot.
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+enum class SyncState { Idle, Checking, Copying, Done, Error };
+
+struct SyncSnapshot {
+    SyncState state = SyncState::Idle;
+    int done = 0;            // files copied so far (while Copying)
+    int total = 0;           // files to copy
+    std::string current;     // name of the file being copied right now
+    int songsSent = 0;       // results, once Done
+    int lyricsSent = 0;
+    int lyricsReceived = 0;
+    int failed = 0;
+    std::string error;       // when state is Error
+};
+
+class Sync {
+    public:
+        Sync() = default;
+        ~Sync();
+        Sync(const Sync&) = delete;
+        Sync& operator=(const Sync&) = delete;
+
+        // server is like "http://192.168.1.20:8765" (from Online::server()).
+        void start(const std::string& server);
+        bool busy();
+        SyncSnapshot snapshot();
+
+        // Songs on the phone that got new lyrics since the last call, so the
+        // UI can forget what it remembered about them and read the new .lrc.
+        std::vector<std::filesystem::path> takeNewLyrics();
+
+    private:
+        void worker(std::string server);
+        void fail(const std::string& error);
+
+        std::mutex mutex;
+        SyncSnapshot shared;
+        std::vector<std::filesystem::path> newLyrics;
+        std::thread thread;
+};

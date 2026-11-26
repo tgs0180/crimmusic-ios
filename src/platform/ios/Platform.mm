@@ -85,39 +85,73 @@ void showImportPicker(SDL_Window* window) {
 }
 
 // ------------------------------------------------------------------ HTTP
+// The address with the query parameters URL-encoded, or nil if it's broken.
+static NSURL* makeURL(const std::string& url, const std::vector<std::pair<std::string, std::string>>& query) {
+    NSURLComponents* components = [NSURLComponents componentsWithString:[NSString stringWithUTF8String:url.c_str()]];
+    // Encode the values ourselves: Apple's queryItems leaves "+", "&" and "="
+    // alone, but servers read "+" as a space and "&" as the next parameter
+    // (a song called "A + B.mp3" would arrive as "A   B.mp3").
+    NSMutableCharacterSet* allowed = [[NSCharacterSet URLQueryAllowedCharacterSet] mutableCopy];
+    [allowed removeCharactersInString:@"+&=?/#"];
+    NSMutableArray<NSURLQueryItem*>* items = [NSMutableArray array];
+    for (const auto& [key, value] : query) {
+        NSString* name = [[NSString stringWithUTF8String:key.c_str()] stringByAddingPercentEncodingWithAllowedCharacters:allowed];
+        NSString* text = [[NSString stringWithUTF8String:value.c_str()] stringByAddingPercentEncodingWithAllowedCharacters:allowed];
+        if (name == nil || text == nil) return nil;
+        [items addObject:[NSURLQueryItem queryItemWithName:name value:text]];
+    }
+    components.percentEncodedQueryItems = items;
+    return components.URL;
+}
+
+// Starts the task and waits until it's done. NSURLSession is asynchronous, but
+// this always runs on a worker thread, so waiting here is fine.
+static int runTask(NSURLSessionTask* (^makeTask)(void (^)(NSData*, NSURLResponse*, NSError*)), std::string& body) {
+    __block int status = 0;
+    __block NSData* data = nil;
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    NSURLSessionTask* task = makeTask(^(NSData* received, NSURLResponse* response, NSError* error) {
+        if (error == nil && [response isKindOfClass:[NSHTTPURLResponse class]]) {
+            status = (int)((NSHTTPURLResponse*)response).statusCode;
+            data = received;
+        }
+        dispatch_semaphore_signal(finished);
+    });
+    [task resume];
+    dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);
+
+    if (data != nil) body.assign(static_cast<const char*>(data.bytes), data.length);
+    return status;
+}
+
 int httpGet(const std::string& url, const std::vector<std::pair<std::string, std::string>>& query, std::string& body, int timeoutSeconds) {
     @autoreleasepool {
-        NSURLComponents* components = [NSURLComponents componentsWithString:[NSString stringWithUTF8String:url.c_str()]];
-        NSMutableArray<NSURLQueryItem*>* items = [NSMutableArray array];
-        for (const auto& [key, value] : query) {
-            [items addObject:[NSURLQueryItem queryItemWithName:[NSString stringWithUTF8String:key.c_str()]
-                                                         value:[NSString stringWithUTF8String:value.c_str()]]];
-        }
-        components.queryItems = items;
-        if (components.URL == nil) return 0;
-
-        NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:components.URL];
+        NSURL* address = makeURL(url, query);
+        if (address == nil) return 0;
+        NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:address];
         request.timeoutInterval = timeoutSeconds;
         [request setValue:@"crimmusic-ios (https://github.com/tgs0180/crimmusic)" forHTTPHeaderField:@"User-Agent"];
+        return runTask(^NSURLSessionTask*(void (^done)(NSData*, NSURLResponse*, NSError*)) {
+            return [[NSURLSession sharedSession] dataTaskWithRequest:request completionHandler:done];
+        }, body);
+    }
+}
 
-        // NSURLSession is asynchronous, but this runs on the lyrics worker
-        // thread, so it's fine to wait here until the answer arrives.
-        __block int status = 0;
-        __block NSData* data = nil;
-        dispatch_semaphore_t finished = dispatch_semaphore_create(0);
-        NSURLSessionDataTask* task = [[NSURLSession sharedSession] dataTaskWithRequest:request
-            completionHandler:^(NSData* received, NSURLResponse* response, NSError* error) {
-                if (error == nil && [response isKindOfClass:[NSHTTPURLResponse class]]) {
-                    status = (int)((NSHTTPURLResponse*)response).statusCode;
-                    data = received;
-                }
-                dispatch_semaphore_signal(finished);
-            }];
-        [task resume];
-        dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);
-
-        if (data != nil) body.assign(static_cast<const char*>(data.bytes), data.length);
-        return status;
+int httpPostFile(const std::string& url, const std::vector<std::pair<std::string, std::string>>& query,
+                 const std::filesystem::path& file, std::string& body, int timeoutSeconds) {
+    @autoreleasepool {
+        NSURL* address = makeURL(url, query);
+        if (address == nil) return 0;
+        NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:address];
+        request.HTTPMethod = @"POST";
+        request.timeoutInterval = timeoutSeconds;
+        [request setValue:@"crimmusic-ios (https://github.com/tgs0180/crimmusic)" forHTTPHeaderField:@"User-Agent"];
+        [request setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
+        // An upload task reads the file itself, so the song is never all in memory at once.
+        NSURL* source = [NSURL fileURLWithPath:[NSString stringWithUTF8String:file.c_str()]];
+        return runTask(^NSURLSessionTask*(void (^done)(NSData*, NSURLResponse*, NSError*)) {
+            return [[NSURLSession sharedSession] uploadTaskWithRequest:request fromFile:source completionHandler:done];
+        }, body);
     }
 }
 

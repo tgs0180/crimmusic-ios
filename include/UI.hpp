@@ -6,6 +6,7 @@
 #include "CoverCache.hpp"
 #include "Lyrics.hpp"
 #include "Online.hpp"
+#include "Sync.hpp"
 #include "Track.hpp"
 
 class Player;
@@ -90,6 +91,13 @@ class UI {
         void drawSearchButtons(Area a, bool input);
         void startOnlineSearch(Source source);
         void drawOnline(Area a, bool input);
+        bool drawServerField(Area field, bool input);
+
+        // sync with desktop crimmusic on the PC (also through crimserver)
+        Sync sync;
+        bool syncOpen = false;
+        SyncState lastSyncState = SyncState::Idle;
+        void drawSync(Area a, bool input);
 
         std::string toast;
         float toastTime = 0.0f;

@@ -65,14 +65,10 @@ int takeImportedCount() {
     return imported.exchange(0);
 }
 
-int httpGet(const std::string& url, const std::vector<std::pair<std::string, std::string>>& query, std::string& body, int timeoutSeconds) {
-    // Same trick as desktop crimmusic: run the curl program.
-    std::vector<std::string> args = { "curl", "-s", "-m", std::to_string(timeoutSeconds), "-A", "crimmusic (https://github.com/tgs0180/crimmusic)",
-                                      "-w", "\n%{http_code}", "-G", url };
-    for (const auto& [key, value] : query) {
-        args.push_back("--data-urlencode");
-        args.push_back(key + "=" + value);
-    }
+// Runs the curl program with these arguments. curl adds the status code on a
+// line of its own at the end (-w), which is split off again here.
+static int runCurl(std::vector<std::string> args, std::string& body) {
+    args.insert(args.end(), { "-s", "-A", "crimmusic (https://github.com/tgs0180/crimmusic)", "-w", "\n%{http_code}" });
     std::vector<const char*> argv;
     for (const std::string& arg : args) argv.push_back(arg.c_str());
     argv.push_back(nullptr);
@@ -99,6 +95,27 @@ int httpGet(const std::string& url, const std::vector<std::pair<std::string, std
     catch (const std::exception&) {
         return 0;
     }
+}
+
+int httpGet(const std::string& url, const std::vector<std::pair<std::string, std::string>>& query, std::string& body, int timeoutSeconds) {
+    // Same trick as desktop crimmusic: run the curl program.
+    std::vector<std::string> args = { "curl", "-m", std::to_string(timeoutSeconds), "-G", url };
+    for (const auto& [key, value] : query) {
+        args.push_back("--data-urlencode");
+        args.push_back(key + "=" + value);
+    }
+    return runCurl(args, body);
+}
+
+int httpPostFile(const std::string& url, const std::vector<std::pair<std::string, std::string>>& query,
+                 const std::filesystem::path& file, std::string& body, int timeoutSeconds) {
+    std::vector<std::string> args = { "curl", "-m", std::to_string(timeoutSeconds), "-H", "Content-Type: application/octet-stream",
+                                      "--data-binary", "@" + file.string(), url };
+    for (const auto& [key, value] : query) {
+        args.push_back("--url-query");   // like --data-urlencode, but into the address
+        args.push_back(key + "=" + value);
+    }
+    return runCurl(args, body);
 }
 
 Insets safeArea(SDL_Window*) {

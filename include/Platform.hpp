@@ -33,6 +33,14 @@ namespace platform {
                 std::string& body,
                 int timeoutSeconds = 8);
 
+    // HTTP POST that sends a file as the request body (used to send songs to
+    // the PC). Same return value and timeout rules as httpGet.
+    int httpPostFile(const std::string& url,
+                     const std::vector<std::pair<std::string, std::string>>& query,
+                     const std::filesystem::path& file,
+                     std::string& body,
+                     int timeoutSeconds = 60);
+
     // Extra space to keep clear at the top/bottom of the screen
     // (notch, Dynamic Island, home indicator), in points.
     struct Insets { float top, bottom, left, right; };
