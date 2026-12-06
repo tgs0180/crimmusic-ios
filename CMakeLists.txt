@@ -71,6 +71,7 @@ set(APP_SOURCES
     src/Online.cpp
     src/Sync.cpp
     src/Stats.cpp
+    src/Recommend.cpp
     src/miniaudio.cpp
     src/stb_impl.cpp)
 

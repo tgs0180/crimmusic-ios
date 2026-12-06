@@ -8,6 +8,7 @@
 #include "Playback.hpp"
 #include "Player.hpp"
 #include "Stats.hpp"
+#include "Recommend.hpp"
 #include "UI.hpp"
 
 int main(int argc, char* argv[]) {
@@ -48,7 +49,9 @@ int main(int argc, char* argv[]) {
         // Count listening time for the song that's loaded.
         const Track* track = nullptr;
         if (!library.empty() && player.loaded() && library.currentSong() == player.file()) track = &library.song(library.currentIndex());
-        stats.update(player.isPlaying(), player.file(), player.length(), track);
+        // (previews from "For you" aren't counted)
+        if (Recommender::isPreview(player.file())) stats.update(false, {}, 0.0f, nullptr);
+        else stats.update(player.isPlaying(), player.file(), player.length(), track);
 
         if (player.isFinished()) {
             stats.songEnded();

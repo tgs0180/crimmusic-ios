@@ -56,6 +56,15 @@ class Online {
         const std::string& server() const { return serverAddress; }
         void setServer(const std::string& address);
 
+        // The two steps on their own (they block, so call them on a background
+        // thread). Also used by the "For you" screen.
+        static bool search(const std::string& server, const std::string& query, Source source,
+                           std::vector<RemoteTrack>& results, std::string& error);
+        // Saves the song in folder as "<name>.mp3" (or "<name> (2).mp3" if
+        // that's taken). saved: where it went.
+        static bool download(const std::string& server, const RemoteTrack& track, const std::string& name,
+                             const std::filesystem::path& folder, std::filesystem::path& saved, std::string& error);
+
     private:
         void searchWorker(std::string server, std::string query, Source source);
         void downloadWorker(std::string server, RemoteTrack track);

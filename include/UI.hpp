@@ -6,6 +6,7 @@
 #include "CoverCache.hpp"
 #include "Lyrics.hpp"
 #include "Online.hpp"
+#include "Recommend.hpp"
 #include "Stats.hpp"
 #include "Sync.hpp"
 #include "Track.hpp"
@@ -112,6 +113,13 @@ class UI {
         bool topSongsOpen = false;  // the full "Top songs" ranking
         int topSongsSort = 0;       // 0 plays, 1 time, 2 full plays, 3 skips
         void drawTopSongs(Area a, bool input);
+
+        // song recommendations ("For you"), from Deezer
+        static int deezerGet(const std::string& url, const Recommender::Query& query, std::string& body);
+        Recommender recommender{&UI::deezerGet};
+        bool forYouOpen = false;
+        void refreshForYou(Library& library);
+        void drawForYou(Player& player, Library& library, Area a, bool input);
 
         std::string toast;
         float toastTime = 0.0f;

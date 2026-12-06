@@ -262,6 +262,19 @@ namespace icon {
         dl->AddRectFilled(g(16, 9), g(20, 20), c, r);
     }
 
+    // Two four-pointed stars, for "For you".
+    static void sparkle(ImDrawList* dl, float cx, float cy, float size, ImU32 c) {
+        Grid g{cx, cy, size / 24.0f};
+        auto star = [&](float x, float y, float r) {
+            float w = r * 0.28f;
+            ImVec2 points[8] = { g(x, y - r), g(x + w, y - w), g(x + r, y), g(x + w, y + w),
+                                 g(x, y + r), g(x - w, y + w), g(x - r, y), g(x - w, y - w) };
+            dl->AddConcavePolyFilled(points, 8, c);
+        };
+        star(10, 13, 9);
+        star(19, 5, 4);
+    }
+
     // Three bouncing bars next to the song that's playing.
     static void equalizer(ImDrawList* dl, float cx, float cy, float size, ImU32 c, bool moving) {
         float t = static_cast<float>(ImGui::GetTime());
@@ -444,6 +457,17 @@ void UI::draw(Player& player, Library& library) {
         showToast(fitText(fontSemiBold, 15.0f, "Downloaded " + downloaded, 300.0f));
     }
 
+    // A recommended song finished downloading: add it to the list too.
+    std::string recommended = recommender.takeFinished();
+    if (!recommended.empty()) {
+        rescanRequested = true;
+        showToast(fitText(fontSemiBold, 15.0f, "Downloaded " + recommended, 300.0f));
+    }
+    // A preview finished downloading: play it. Previews that stopped playing get deleted.
+    std::filesystem::path preview = recommender.takePreviewToPlay();
+    if (!preview.empty()) player.play(preview);
+    recommender.cleanPreviews(player.file());
+
     // Lyrics copied from the PC: forget what we knew, so the new .lrc is read.
     for (const std::filesystem::path& song : sync.takeNewLyrics()) lyrics.forget(song);
     SyncState syncState = sync.snapshot().state;
@@ -546,6 +570,10 @@ void UI::drawLibrary(Player& player, Library& library, Area content, float botto
         drawOnline(list, input);
         return;
     }
+    if (forYouOpen) {
+        drawForYou(player, library, list, input);
+        return;
+    }
     if (library.empty()) {
         if (searchText[0] != '\0') drawSearchButtons(Area{ list.x, list.y, list.w, searchButtonsHeight }, input);
         else drawEmpty(list, "No songs yet", "Tap + to import MP3s, search SoundCloud/YouTube\nabove, or copy them into Files > On My iPhone");
@@ -563,7 +591,10 @@ void UI::drawHeader(Library& library, Area a, bool input) {
     char count[32];
     std::snprintf(count, sizeof(count), library.size() == 1 ? "%zu song" : "%zu songs", library.size());
     float titleW = textWidth(fontBold, 32.0f, "Library");
-    drawText(dl, fontRegular, 14.0f, a.x + side + titleW + 10, a.y + 24, col(palette::subtle), count);
+    // (on narrow phones the buttons need that space, so it's left out there)
+    float countEnd = a.x + side + titleW + 10 + textWidth(fontRegular, 14.0f, count);
+    float buttonsStart = a.x + a.w - side - 20.0f * 8 - 14 * 3 - 4;
+    if (countEnd < buttonsStart) drawText(dl, fontRegular, 14.0f, a.x + side + titleW + 10, a.y + 24, col(palette::subtle), count);
 
     // Import button
     float r = 20.0f;
@@ -585,6 +616,7 @@ void UI::drawHeader(Library& library, Area a, bool input) {
     if (input && tapped(syncButton)) {
         syncOpen = !syncOpen;
         statsOpen = false;
+        forYouOpen = false;
         onlineOpen = false;
         online.clear();
         scroll = 0.0f;
@@ -601,9 +633,29 @@ void UI::drawHeader(Library& library, Area a, bool input) {
         statsOpen = !statsOpen;
         topSongsOpen = false;
         syncOpen = false;
+        forYouOpen = false;
         onlineOpen = false;
         online.clear();
         statsAge = 1e9f; // read the numbers again now
+        scroll = 0.0f;
+        scrollVelocity = 0.0f;
+    }
+
+    // "For you" button, left of the stats button
+    float fx = tx - r * 2 - 14;
+    Area forYouButton{ fx - r - 6, by - r - 6, (r + 6) * 2, (r + 6) * 2 };
+    bool forYouHeld = input && touch.down && forYouButton.contains(touch.startX, touch.startY) && !touch.moved;
+    dl->AddCircleFilled(ImVec2(fx, by), r, col(forYouHeld || forYouOpen ? palette::overlay : palette::surface));
+    icon::sparkle(dl, fx, by, 20.0f, col(palette::crimson));
+    if (input && tapped(forYouButton)) {
+        forYouOpen = !forYouOpen;
+        statsOpen = false;
+        topSongsOpen = false;
+        syncOpen = false;
+        onlineOpen = false;
+        online.clear();
+        // The first time: make a list.
+        if (forYouOpen && recommender.snapshot().state == RecommendState::Idle) refreshForYou(library);
         scroll = 0.0f;
         scrollVelocity = 0.0f;
     }
@@ -629,6 +681,7 @@ void UI::drawHeader(Library& library, Area a, bool input) {
         if (ImGui::IsItemActivated()) {
             syncOpen = false;
             statsOpen = false;
+            forYouOpen = false;
         }
         ImGui::PopStyleColor();
         ImGui::PopFont();
@@ -849,6 +902,7 @@ void UI::startOnlineSearch(Source source) {
     if (searchText[0] == '\0') return;
     online.startSearch(searchText, source);
     onlineOpen = true;
+    forYouOpen = false;
     scroll = 0.0f;
     scrollVelocity = 0.0f;
 }
@@ -1734,6 +1788,180 @@ void UI::drawNpLyrics(Player& player, const Track& track, Area a) {
         if (text.empty()) continue;
         float ly = centreY + offset * spacing - size / 2;
         drawText(dl, font, size, a.x + (a.w - textWidth(font, size, text.c_str())) / 2, ly, ImGui::GetColorU32(c), text.c_str());
+    }
+    dl->PopClipRect();
+}
+
+// ------------------------------------------------------------------ "For you"
+int UI::deezerGet(const std::string& url, const Recommender::Query& query, std::string& body) {
+    return platform::httpGet(url, query, body, 10);
+}
+
+void UI::refreshForYou(Library& library) {
+    std::vector<Track> songs;
+    for (std::size_t i = 0; i < library.size(); i++) songs.push_back(library.song(i));
+    recommender.refresh(stats != nullptr ? stats->summary() : StatsSummary{}, songs);
+}
+
+// Songs you might like (from Deezer). Tap one to play it (downloaded into a
+// temporary folder, deleted again when something else plays), or tap the
+// download arrow to keep it. Both find the song on YouTube through crimserver.
+void UI::drawForYou(Player& player, Library& library, Area a, bool input) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    RecommendSnapshot snap = recommender.snapshot();
+    const float side = 16.0f;
+    float cx = a.x + a.w / 2;
+
+    // --- top bar
+    Area back{ a.x, a.y, 130, 40 };
+    bool backHeld = input && touch.down && !touch.moved && back.contains(touch.startX, touch.startY);
+    ImU32 backColour = col(backHeld ? palette::pink : palette::crimson);
+    icon::chevronLeft(dl, a.x + side + 8, a.y + 20, 22.0f, backColour);
+    drawText(dl, fontSemiBold, 16.0f, a.x + side + 22, a.y + 11, backColour, "Library");
+    const char* title = "For you";
+    drawText(dl, fontSemiBold, 14.0f, a.x + a.w - side - textWidth(fontSemiBold, 14.0f, title), a.y + 13, col(palette::subtle), title);
+    if (input && tapped(back)) {
+        forYouOpen = false;
+        scroll = 0.0f;
+        scrollVelocity = 0.0f;
+        return;
+    }
+
+    // Downloads go through crimserver, so it needs the address too.
+    drawServerField(Area{ a.x + side, a.y + 44, a.w - side * 2, 36 }, input);
+
+    // --- "Based on ..." and a button for a new list
+    bool loading = snap.state == RecommendState::Loading;
+    Area refresh{ a.x + a.w - side - 92, a.y + 90, 92, 32 };
+    bool refreshHeld = input && !loading && touch.down && !touch.moved && refresh.contains(touch.startX, touch.startY);
+    dl->AddRectFilled(ImVec2(refresh.x, refresh.y), ImVec2(refresh.x + refresh.w, refresh.y + refresh.h),
+                      col(refreshHeld ? palette::overlay : palette::surface), 16.0f);
+    const char* refreshLabel = "Refresh";
+    drawText(dl, fontSemiBold, 14.0f, refresh.x + (refresh.w - textWidth(fontSemiBold, 14.0f, refreshLabel)) / 2, refresh.y + 7,
+             col(loading ? palette::muted : palette::crimson), refreshLabel);
+    if (input && !loading && tapped(refresh)) {
+        refreshForYou(library);
+        scroll = 0.0f;
+        scrollVelocity = 0.0f;
+    }
+    if (!snap.seeds.empty()) {
+        std::string based = "Based on ";
+        for (std::size_t i = 0; i < snap.seeds.size(); i++) based += (i ? ", " : "") + snap.seeds[i];
+        float bw = refresh.x - 10 - (a.x + side + 4);
+        drawText(dl, fontRegular, 14.0f, a.x + side + 4, refresh.y + 7, col(palette::subtle), fitText(fontRegular, 14.0f, based, bw).c_str());
+    }
+
+    Area list{ a.x, a.y + 132, a.w, a.h - 132 };
+
+    // --- busy / error / empty
+    auto centred = [&](float y, const std::string& text) {
+        std::string shown = fitText(fontRegular, 15.0f, text, list.w - 40);
+        drawText(dl, fontRegular, 15.0f, cx - textWidth(fontRegular, 15.0f, shown.c_str()) / 2, y, col(palette::subtle), shown.c_str());
+    };
+    if (loading) {
+        icon::spinner(dl, cx, list.y + 50, 32.0f, col(palette::crimson));
+        centred(list.y + 80, "Finding songs you might like...");
+        return;
+    }
+    if (snap.state == RecommendState::Error) {
+        centred(list.y + 30, snap.error);
+        return;
+    }
+    if (snap.state != RecommendState::Ready) return;
+    if (snap.songs.empty()) {
+        centred(list.y + 30, "No new songs found. Try Refresh later.");
+        return;
+    }
+
+    // --- the songs: tap one to play it, tap the arrow to download it
+    std::string server = online.server();
+    // Search YouTube for the song and download the top result into folder (on a background thread).
+    Recommender::Fetch fetch = [server](const Recommendation& wanted, const std::filesystem::path& folder,
+                                        std::filesystem::path& saved, std::string& error) {
+        std::vector<RemoteTrack> results;
+        if (!Online::search(server, wanted.searchQuery(), Source::YouTube, results, error)) return false;
+        if (results.empty()) {
+            error = "Nothing found on YouTube";
+            return false;
+        }
+        return Online::download(server, results.front(), wanted.fileName(), folder, saved, error);
+    };
+
+    const float rowHeight = 64.0f;
+    updateScroll(list, rowHeight * snap.songs.size() + 8.0f, input);
+    dl->PushClipRect(ImVec2(list.x, list.y), ImVec2(list.x + list.w, list.y + list.h), true);
+    for (std::size_t k = 0; k < snap.songs.size(); k++) {
+        const Recommendation& song = snap.songs[k];
+        Area row{ list.x, list.y - scroll + k * rowHeight, list.w, rowHeight };
+        if (row.y + row.h < list.y || row.y > list.y + list.h) continue;
+        Area downloadArea{ row.x + row.w - 60, row.y, 60, rowHeight };
+        bool loaded = song.preview == Recommendation::Preview::Ready && player.file() == song.previewFile;
+
+        bool held = input && touch.down && !touch.moved && row.contains(touch.startX, touch.startY) && list.contains(touch.startX, touch.startY) &&
+                    !downloadArea.contains(touch.startX, touch.startY);
+        if (held) dl->AddRectFilled(ImVec2(row.x, row.y), ImVec2(row.x + row.w, row.y + row.h), col(palette::surface));
+
+        // play button on the left
+        float px = row.x + 34;
+        float py = row.y + rowHeight / 2;
+        dl->AddCircleFilled(ImVec2(px, py), 18.0f, col(loaded ? palette::crimson : palette::surface));
+        switch (song.preview) {
+            case Recommendation::Preview::Loading: icon::spinner(dl, px, py, 22.0f, col(palette::crimson)); break;
+            case Recommendation::Preview::Failed: icon::cross(dl, px, py, 16.0f, col(palette::bright)); break;
+            default:
+                if (loaded && player.isPlaying()) icon::pause(dl, px, py, 16.0f, col(palette::text));
+                else icon::play(dl, px + 1, py, 16.0f, col(loaded ? palette::text : palette::crimson));
+                break;
+        }
+
+        // title, then "artist · like <favourite>"
+        float tx = row.x + 64;
+        float tw = row.w - 64 - 60;
+        std::string details = song.artist + "  \xC2\xB7  like " + song.because;
+        drawText(dl, fontSemiBold, 16.0f, tx, row.y + 13, col(loaded ? palette::bright : palette::text), fitText(fontSemiBold, 16.0f, song.title, tw).c_str());
+        drawText(dl, fontRegular, 14.0f, tx, row.y + 35, col(palette::subtle), fitText(fontRegular, 14.0f, details, tw).c_str());
+
+        // download state on the right
+        float ix = row.x + row.w - 32;
+        float iy = row.y + rowHeight / 2;
+        bool downloadHeld = input && touch.down && !touch.moved && downloadArea.contains(touch.startX, touch.startY) && list.contains(touch.startX, touch.startY);
+        if (downloadHeld) dl->AddCircleFilled(ImVec2(ix, iy), 20.0f, col(palette::surface));
+        switch (song.download) {
+            case Recommendation::Download::None: icon::download(dl, ix, iy, 22.0f, col(palette::crimson)); break;
+            case Recommendation::Download::Busy: icon::spinner(dl, ix, iy, 24.0f, col(palette::crimson)); break;
+            case Recommendation::Download::Done: icon::check(dl, ix, iy, 22.0f, col(palette::subtle)); break;
+            case Recommendation::Download::Failed: icon::cross(dl, ix, iy, 20.0f, col(palette::bright)); break;
+        }
+
+        if (k + 1 < snap.songs.size()) {
+            dl->AddLine(ImVec2(tx, row.y + rowHeight - 0.5f), ImVec2(row.x + row.w, row.y + rowHeight - 0.5f), col(palette::overlay), 1.0f);
+        }
+        if (!input || !list.contains(touch.x, touch.y)) continue;
+
+        if (tapped(downloadArea)) {
+            if (song.download == Recommendation::Download::Busy || song.download == Recommendation::Download::Done) continue;
+            if (song.preview != Recommendation::Preview::Ready && server.empty()) {
+                showToast("Fill in the server address first");
+                continue;
+            }
+            if (song.download == Recommendation::Download::Failed && !song.error.empty()) showToast(fitText(fontSemiBold, 15.0f, song.error + " - trying again", 300.0f));
+            else showToast("Downloading...");
+            recommender.download(k, fetch, platform::musicFolder());
+        }
+        else if (tapped(row)) {
+            if (loaded) {
+                player.togglePause();
+                continue;
+            }
+            if (song.preview == Recommendation::Preview::Loading) continue;
+            if (song.preview != Recommendation::Preview::Ready && server.empty()) {
+                showToast("Fill in the server address first");
+                continue;
+            }
+            if (song.preview == Recommendation::Preview::Failed && !song.previewError.empty()) showToast(fitText(fontSemiBold, 15.0f, song.previewError + " - trying again", 300.0f));
+            else if (song.preview != Recommendation::Preview::Ready) showToast("Loading " + fitText(fontSemiBold, 15.0f, song.title, 220.0f) + "...");
+            recommender.preview(k, fetch);
+        }
     }
     dl->PopClipRect();
 }

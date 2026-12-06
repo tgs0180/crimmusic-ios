@@ -74,14 +74,12 @@ void Online::startSearch(const std::string& query, Source source) {
     searchThread = std::thread(&Online::searchWorker, this, serverAddress, query, source);
 }
 
-void Online::searchWorker(std::string server, std::string query, Source source) {
+bool Online::search(const std::string& server, const std::string& query, Source source,
+                    std::vector<RemoteTrack>& results, std::string& error) {
     std::string body;
     const char* sourceName = source == Source::YouTube ? "youtube" : "soundcloud";
     // yt-dlp needs a few seconds to search, so wait longer than for lyrics.
     int status = platform::httpGet(server + "/search", { {"q", query}, {"source", sourceName} }, body, 60);
-
-    std::vector<RemoteTrack> results;
-    std::string error;
     if (status == 0) error = "Can't reach the server. Is crimserver running?";
     else if (status != 200) error = "Server error: " + body;
     else {
@@ -100,6 +98,13 @@ void Online::searchWorker(std::string server, std::string query, Source source) 
             error = "The server sent something strange";
         }
     }
+    return error.empty();
+}
+
+void Online::searchWorker(std::string server, std::string query, Source source) {
+    std::vector<RemoteTrack> results;
+    std::string error;
+    search(server, query, source, results, error);
 
     std::lock_guard<std::mutex> lock(mutex);
     shared.results = std::move(results);
@@ -137,35 +142,50 @@ static std::string safeFileName(std::string name) {
     return name.empty() ? "song" : name;
 }
 
-void Online::downloadWorker(std::string server, RemoteTrack track) {
+bool Online::download(const std::string& server, const RemoteTrack& track, const std::string& wantedName,
+                      const std::filesystem::path& folder, std::filesystem::path& saved, std::string& error) {
     std::string body;
     // The server only answers once yt-dlp has finished, which can take a while.
     int status = platform::httpGet(server + "/download", { {"url", track.url} }, body, 300);
-    bool ok = status == 200 && !body.empty();
-
-    std::string name = track.source == Source::YouTube ? track.title : track.uploader + " - " + track.title;
-    name = safeFileName(name);
-    if (ok) {
-        // Write to a ".part" file first and rename it when it's complete, so
-        // the library never sees half a song.
-        std::filesystem::path folder = platform::musicFolder();
-        std::filesystem::path partial = folder / (name + ".part");
-        {
-            std::ofstream out(partial, std::ios::binary);
-            out.write(body.data(), static_cast<std::streamsize>(body.size()));
-            ok = static_cast<bool>(out);
-        }
-        std::filesystem::path target = folder / (name + ".mp3");
-        std::error_code error;
-        for (int n = 2; std::filesystem::exists(target, error); n++) {
-            target = folder / (name + " (" + std::to_string(n) + ").mp3");
-        }
-        if (ok) std::filesystem::rename(partial, target, error);
-        if (!ok || error) {
-            ok = false;
-            std::filesystem::remove(partial, error);
-        }
+    if (status == 0) {
+        error = "Can't reach the server. Is crimserver running?";
+        return false;
     }
+    if (status != 200 || body.empty()) {
+        error = "The server couldn't download it";
+        return false;
+    }
+
+    // Write to a ".part" file first and rename it when it's complete, so
+    // the library never sees half a song.
+    std::string name = safeFileName(wantedName);
+    std::filesystem::path partial = folder / (name + ".part");
+    bool ok;
+    {
+        std::ofstream out(partial, std::ios::binary);
+        out.write(body.data(), static_cast<std::streamsize>(body.size()));
+        ok = static_cast<bool>(out);
+    }
+    std::filesystem::path target = folder / (name + ".mp3");
+    std::error_code fsError;
+    for (int n = 2; std::filesystem::exists(target, fsError); n++) {
+        target = folder / (name + " (" + std::to_string(n) + ").mp3");
+    }
+    if (ok) std::filesystem::rename(partial, target, fsError);
+    if (!ok || fsError) {
+        std::filesystem::remove(partial, fsError);
+        error = "Couldn't save the song";
+        return false;
+    }
+    saved = target;
+    return true;
+}
+
+void Online::downloadWorker(std::string server, RemoteTrack track) {
+    std::string name = track.source == Source::YouTube ? track.title : track.uploader + " - " + track.title;
+    std::filesystem::path saved;
+    std::string error;
+    bool ok = download(server, track, name, platform::musicFolder(), saved, error);
 
     std::lock_guard<std::mutex> lock(mutex);
     for (Download& download : shared.downloads) {
