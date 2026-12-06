@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 # On the Mac (GitHub Actions) this is configured with -DCMAKE_SYSTEM_NAME=iOS.
 # On Linux it builds a desktop test version in a phone-sized window.
-project(crimmusic VERSION 1.8 LANGUAGES C CXX)
+project(crimmusic VERSION 1.9 LANGUAGES C CXX)
 if(IOS)
     enable_language(OBJC OBJCXX)
 endif()
