@@ -57,6 +57,7 @@ struct StatsSummary {
     struct Entry {
         std::string name;     // song title or artist
         std::string detail;   // the artist (for songs)
+        std::string file;     // the song's file name (for songs)
         double seconds = 0;
         int plays = 0;
         int fullPlays = 0;
@@ -83,6 +84,7 @@ struct StatsSummary {
     long long since = 0;
     std::vector<std::string> devices; // names of the devices that were added up
 
+    std::vector<Entry> allSongs;      // every song you listened to, most played first
     std::vector<Entry> topSongs;      // most played
     std::vector<Entry> topArtists;    // most listened (time)
     std::vector<Entry> mostFinished;  // most often played to the end

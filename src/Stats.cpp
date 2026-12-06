@@ -316,7 +316,7 @@ StatsSummary Stats::summary() {
         sum.plays += s.plays;
         sum.fullPlays += s.fullPlays;
         sum.skips += s.skips;
-        songList.push_back(StatsSummary::Entry{ s.title, s.artist, s.seconds, s.plays, s.fullPlays, s.skips });
+        songList.push_back(StatsSummary::Entry{ s.title, s.artist, name, s.seconds, s.plays, s.fullPlays, s.skips });
         std::string artist = s.artist.empty() ? "Unknown artist" : s.artist;
         StatsSummary::Entry& a = artists[artist];
         a.name = artist;
@@ -338,6 +338,10 @@ StatsSummary Stats::summary() {
         return result;
     };
     using E = StatsSummary::Entry;
+    sum.allSongs = songList;
+    std::sort(sum.allSongs.begin(), sum.allSongs.end(), [](const E& a, const E& b) {
+        return a.plays != b.plays ? a.plays > b.plays : a.seconds > b.seconds;
+    });
     sum.topSongs = top(songList,
         [](const E& a, const E& b) { return a.plays != b.plays ? a.plays > b.plays : a.seconds > b.seconds; },
         [](const E& e) { return e.plays > 0; });

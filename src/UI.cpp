@@ -599,6 +599,7 @@ void UI::drawHeader(Library& library, Area a, bool input) {
     icon::stats(dl, tx, by, 20.0f, col(palette::crimson));
     if (input && tapped(statsButton) && stats != nullptr) {
         statsOpen = !statsOpen;
+        topSongsOpen = false;
         syncOpen = false;
         onlineOpen = false;
         online.clear();
@@ -1086,6 +1087,10 @@ void UI::drawStats(Area a, bool input) {
         statsAge = 0.0f;
     }
     const StatsSummary& sum = statsSummary;
+    if (topSongsOpen) {
+        drawTopSongs(a, input);
+        return;
+    }
 
     // --- top bar
     Area back{ a.x, a.y, 130, 40 };
@@ -1097,6 +1102,7 @@ void UI::drawStats(Area a, bool input) {
     drawText(dl, fontSemiBold, 14.0f, a.x + a.w - side - textWidth(fontSemiBold, 14.0f, title), a.y + 13, col(palette::subtle), title);
     if (input && tapped(back)) {
         statsOpen = false;
+        topSongsOpen = false;
         scroll = 0.0f;
         return;
     }
@@ -1179,6 +1185,20 @@ void UI::drawStats(Area a, bool input) {
     ranking("Top songs", sum.topSongs, [&](const StatsSummary::Entry& e) {
         return (e.detail.empty() ? std::string() : e.detail + " \xC2\xB7 ") + times(e.plays, "play", "plays") + " \xC2\xB7 " + formatDuration(e.seconds);
     });
+    // button to the full ranking
+    if (!sum.allSongs.empty()) {
+        Area all{ left, y - 6, width, 44 };
+        bool held = input && touch.down && !touch.moved && all.contains(touch.startX, touch.startY) && list.contains(touch.startX, touch.startY);
+        dl->AddRectFilled(ImVec2(all.x, all.y), ImVec2(all.x + all.w, all.y + all.h), col(held ? palette::overlay : palette::surface), 12.0f);
+        std::string label = "See all " + std::to_string(sum.allSongs.size()) + " songs";
+        drawText(dl, fontSemiBold, 16.0f, all.x + (all.w - textWidth(fontSemiBold, 16.0f, label.c_str())) / 2, all.y + 12, col(palette::crimson), label.c_str());
+        if (input && tapped(all) && list.contains(touch.x, touch.y)) {
+            topSongsOpen = true;
+            scroll = 0.0f;
+            scrollVelocity = 0.0f;
+        }
+        y += 56;
+    }
     ranking("Top artists", sum.topArtists, [&](const StatsSummary::Entry& e) {
         return formatDuration(e.seconds) + " \xC2\xB7 " + times(e.plays, "play", "plays");
     });
@@ -1227,6 +1247,120 @@ void UI::drawStats(Area a, bool input) {
 
     dl->PopClipRect();
     statsHeight = y - top;
+}
+
+// ------------------------------------------------------------------ top songs (every song, ranked)
+void UI::drawTopSongs(Area a, bool input) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float side = 16.0f;
+
+    // --- top bar: "< Stats"
+    Area back{ a.x, a.y, 130, 40 };
+    bool backHeld = input && touch.down && !touch.moved && back.contains(touch.startX, touch.startY);
+    ImU32 backColour = col(backHeld ? palette::pink : palette::crimson);
+    icon::chevronLeft(dl, a.x + side + 8, a.y + 20, 22.0f, backColour);
+    drawText(dl, fontSemiBold, 16.0f, a.x + side + 22, a.y + 11, backColour, "Stats");
+    const char* title = "Top songs";
+    drawText(dl, fontSemiBold, 14.0f, a.x + a.w - side - textWidth(fontSemiBold, 14.0f, title), a.y + 13, col(palette::subtle), title);
+    if (input && tapped(back)) {
+        topSongsOpen = false;
+        scroll = 0.0f;
+        scrollVelocity = 0.0f;
+        return;
+    }
+
+    // --- what to rank by
+    static const char* sorts[] = { "Plays", "Time", "Full", "Skips" };
+    float gap = 8;
+    float chipW = (a.w - side * 2 - gap * 3) / 4;
+    for (int i = 0; i < 4; i++) {
+        Area chip{ a.x + side + i * (chipW + gap), a.y + 46, chipW, 34 };
+        bool active = topSongsSort == i;
+        dl->AddRectFilled(ImVec2(chip.x, chip.y), ImVec2(chip.x + chip.w, chip.y + chip.h), col(active ? palette::crimson : palette::surface), 17.0f);
+        float lw = textWidth(fontSemiBold, 14.0f, sorts[i]);
+        drawText(dl, fontSemiBold, 14.0f, chip.x + (chip.w - lw) / 2, chip.y + 8, col(active ? palette::text : palette::subtle), sorts[i]);
+        if (input && tapped(chip) && !active) {
+            topSongsSort = i;
+            scroll = 0.0f;
+            scrollVelocity = 0.0f;
+        }
+    }
+
+    // sort a copy of the list the way that was picked
+    using E = StatsSummary::Entry;
+    std::vector<E> songs = statsSummary.allSongs;
+    auto key = [this](const E& e) -> double {
+        switch (topSongsSort) {
+            case 1: return e.seconds;
+            case 2: return e.fullPlays;
+            case 3: return e.skips;
+            default: return e.plays;
+        }
+    };
+    std::stable_sort(songs.begin(), songs.end(), [&](const E& x, const E& y) {
+        return key(x) != key(y) ? key(x) > key(y) : x.seconds > y.seconds;
+    });
+
+    Area list{ a.x, a.y + 90, a.w, a.h - 90 };
+    const float rowHeight = 64.0f;
+    updateScroll(list, rowHeight * songs.size() + 8.0f, input);
+    if (songs.empty()) {
+        drawText(dl, fontRegular, 15.0f, list.x + side, list.y + 20, col(palette::subtle), "No songs yet");
+        return;
+    }
+
+    dl->PushClipRect(ImVec2(list.x, list.y), ImVec2(list.x + list.w, list.y + list.h), true);
+    float top = list.y - scroll;
+    int first = std::max(0, static_cast<int>((list.y - top) / rowHeight));
+    int last = std::min(static_cast<int>(songs.size()) - 1, static_cast<int>((list.y + list.h - top) / rowHeight));
+    const float cover = 48.0f;
+    std::filesystem::path folder = platform::musicFolder();
+    auto times = [](int n, const char* one, const char* many) { return std::to_string(n) + " " + (n == 1 ? one : many); };
+
+    for (int k = first; k <= last; k++) {
+        const E& e = songs[static_cast<std::size_t>(k)];
+        float ry = top + k * rowHeight;
+
+        // rank
+        std::string rank = std::to_string(k + 1);
+        float rankW = 34.0f;
+        drawText(dl, fontBold, 17.0f, list.x + side + (rankW - textWidth(fontBold, 17.0f, rank.c_str())) / 2, ry + 21,
+                 col(k < 3 ? palette::crimson : palette::muted), rank.c_str());
+
+        // cover (if the song is on this phone)
+        float cx = list.x + side + rankW + 6;
+        float cy = ry + (rowHeight - cover) / 2;
+        std::filesystem::path file = folder / e.file;
+        covers.request(file);
+        SDL_Texture* tex = covers.get(file);
+        if (tex != nullptr) {
+            dl->AddImageRounded((ImTextureID)(intptr_t)tex, ImVec2(cx, cy), ImVec2(cx + cover, cy + cover), ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 6.0f);
+        }
+        else {
+            dl->AddRectFilled(ImVec2(cx, cy), ImVec2(cx + cover, cy + cover), col(palette::overlay), 6.0f);
+            icon::note(dl, cx + cover / 2, cy + cover / 2, 20.0f, col(palette::muted));
+        }
+
+        // title, artist, and the number it's ranked by
+        std::string value;
+        switch (topSongsSort) {
+            case 1: value = formatDuration(e.seconds); break;
+            case 2: value = times(e.fullPlays, "full", "full"); break;
+            case 3: value = times(e.skips, "skip", "skips"); break;
+            default: value = times(e.plays, "play", "plays"); break;
+        }
+        float valueW = textWidth(fontSemiBold, 14.0f, value.c_str());
+        float tx = cx + cover + 12;
+        float tw = list.x + list.w - side - valueW - 12 - tx;
+        drawText(dl, fontSemiBold, 16.0f, tx, ry + 13, col(palette::text), fitText(fontSemiBold, 16.0f, e.name, tw).c_str());
+        drawText(dl, fontRegular, 14.0f, tx, ry + 35, col(palette::subtle), fitText(fontRegular, 14.0f, e.detail, tw).c_str());
+        drawText(dl, fontSemiBold, 14.0f, list.x + list.w - side - valueW, ry + 23, col(palette::subtle), value.c_str());
+
+        if (k + 1 < static_cast<int>(songs.size())) {
+            dl->AddLine(ImVec2(tx, ry + rowHeight - 0.5f), ImVec2(list.x + list.w - side, ry + rowHeight - 0.5f), col(palette::surface), 1.0f);
+        }
+    }
+    dl->PopClipRect();
 }
 
 void UI::drawMiniPlayer(Player& player, Library& library, Area a, bool input) {

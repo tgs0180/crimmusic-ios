@@ -109,6 +109,9 @@ class UI {
         float statsAge = 0.0f;      // seconds since statsSummary was made
         float statsHeight = 0.0f;   // height of everything on the stats screen (for scrolling)
         void drawStats(Area a, bool input);
+        bool topSongsOpen = false;  // the full "Top songs" ranking
+        int topSongsSort = 0;       // 0 plays, 1 time, 2 full plays, 3 skips
+        void drawTopSongs(Area a, bool input);
 
         std::string toast;
         float toastTime = 0.0f;
