@@ -8,6 +8,9 @@
 //  - lyrics the PC has but the phone doesn't (like ones made with the desktop
 //    lyrics maker) are copied to the phone
 //
+//  - listening stats (see Stats.hpp) are swapped: this phone's own stats go to
+//    the PC, and the PC's (and other devices') stats come back
+//
 // Songs are matched by file name. Nothing that already exists on either side
 // is ever replaced. Like Online, the work happens on a background thread and
 // the UI reads a snapshot.
@@ -29,6 +32,8 @@ struct SyncSnapshot {
     int lyricsReceived = 0;
     int songsReceived = 0;
     int failed = 0;
+    bool statsShared = false; // stats were swapped with the PC
+    std::string statsError;   // why they weren't (the files still get synced)
     std::string error;       // when state is Error
 };
 
@@ -40,7 +45,9 @@ class Sync {
         Sync& operator=(const Sync&) = delete;
 
         // server is like "http://192.168.1.20:8765" (from Online::server()).
-        void start(const std::string& server);
+        // statsFolder and device come from Stats (folder() and device()); save
+        // the stats before starting, so the newest numbers are sent.
+        void start(const std::string& server, const std::filesystem::path& statsFolder, const std::string& device);
         bool busy();
         SyncSnapshot snapshot();
 
@@ -49,7 +56,8 @@ class Sync {
         std::vector<std::filesystem::path> takeNewLyrics();
 
     private:
-        void worker(std::string server);
+        void worker(std::string server, std::filesystem::path statsFolder, std::string device);
+        void syncStats(const std::string& server, const std::filesystem::path& statsFolder, const std::string& device);
         void fail(const std::string& error);
 
         std::mutex mutex;

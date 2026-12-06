@@ -3,6 +3,7 @@
 #include "Platform.hpp"
 #include "Playback.hpp"
 #include "Player.hpp"
+#include "Stats.hpp"
 #include "StringUtils.hpp"
 #include <SDL3/SDL.h>
 #include "imgui.h"
@@ -12,6 +13,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <iostream>
 
 // Everything here is drawn by hand with ImGui's draw list (shapes + text)
@@ -63,6 +65,33 @@ static std::string fitText(ImFont* font, float size, const std::string& text, fl
 static void formatTime(float seconds, char* buffer, std::size_t size) {
     int total = std::max(0, static_cast<int>(seconds));
     std::snprintf(buffer, size, "%d:%02d", total / 60, total % 60);
+}
+
+// 4000 seconds -> "1 h 6 m", 300 -> "5 m", 40 -> "40 s".
+static std::string formatDuration(double seconds) {
+    long long total = static_cast<long long>(seconds);
+    char buffer[32];
+    if (total >= 3600) std::snprintf(buffer, sizeof(buffer), "%lld h %lld m", total / 3600, (total / 60) % 60);
+    else if (total >= 60) std::snprintf(buffer, sizeof(buffer), "%lld m", total / 60);
+    else std::snprintf(buffer, sizeof(buffer), "%lld s", total);
+    return buffer;
+}
+
+// "2026-12-06" -> "6 Dec 2026"
+static std::string formatDay(const std::string& day) {
+    static const char* months[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    int y = 0, m = 0, d = 0;
+    if (std::sscanf(day.c_str(), "%d-%d-%d", &y, &m, &d) != 3 || m < 1 || m > 12) return day;
+    return std::to_string(d) + " " + months[m - 1] + " " + std::to_string(y);
+}
+
+static std::string formatDate(long long when) {
+    std::time_t t = static_cast<std::time_t>(when);
+    std::tm tm{};
+    localtime_r(&t, &tm);
+    char buffer[16];
+    std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+    return formatDay(buffer);
 }
 
 static float easeOut(float t) {
@@ -222,6 +251,15 @@ namespace icon {
         dl->AddPolyline(stem, 4, c, 0, w);
         dl->AddCircleFilled(g(6, 18), 3 * s, c);
         dl->AddCircleFilled(g(18, 16), 3 * s, c);
+    }
+
+    // A small bar chart, for "stats".
+    static void stats(ImDrawList* dl, float cx, float cy, float size, ImU32 c) {
+        Grid g{cx, cy, size / 24.0f};
+        float r = size * 0.05f;
+        dl->AddRectFilled(g(4, 13), g(8, 20), c, r);
+        dl->AddRectFilled(g(10, 5), g(14, 20), c, r);
+        dl->AddRectFilled(g(16, 9), g(20, 20), c, r);
     }
 
     // Three bouncing bars next to the song that's playing.
@@ -414,6 +452,7 @@ void UI::draw(Player& player, Library& library) {
         if (syncState == SyncState::Done && sync.snapshot().songsReceived > 0) rescanRequested = true;
         if (!syncOpen && syncState == SyncState::Done) showToast("Sync with PC finished");
         if (!syncOpen && syncState == SyncState::Error) showToast("Sync with PC failed");
+        if (syncState == SyncState::Done) statsAge = 1e9f; // other devices' stats may have come in
         lastSyncState = syncState;
     }
 
@@ -495,6 +534,10 @@ void UI::drawLibrary(Player& player, Library& library, Area content, float botto
     drawHeader(library, Area{ content.x, content.y, content.w, headerHeight }, input);
     Area list{ content.x, content.y + headerHeight, content.w, bottom - (content.y + headerHeight) };
 
+    if (statsOpen) {
+        drawStats(list, input);
+        return;
+    }
     if (syncOpen) {
         drawSync(list, input);
         return;
@@ -541,8 +584,25 @@ void UI::drawHeader(Library& library, Area a, bool input) {
     else icon::sync(dl, sx, by, 22.0f, col(palette::crimson));
     if (input && tapped(syncButton)) {
         syncOpen = !syncOpen;
+        statsOpen = false;
         onlineOpen = false;
         online.clear();
+        scroll = 0.0f;
+        scrollVelocity = 0.0f;
+    }
+
+    // Stats button, left of the sync button
+    float tx = sx - r * 2 - 14;
+    Area statsButton{ tx - r - 6, by - r - 6, (r + 6) * 2, (r + 6) * 2 };
+    bool statsHeld = input && touch.down && statsButton.contains(touch.startX, touch.startY) && !touch.moved;
+    dl->AddCircleFilled(ImVec2(tx, by), r, col(statsHeld || statsOpen ? palette::overlay : palette::surface));
+    icon::stats(dl, tx, by, 20.0f, col(palette::crimson));
+    if (input && tapped(statsButton) && stats != nullptr) {
+        statsOpen = !statsOpen;
+        syncOpen = false;
+        onlineOpen = false;
+        online.clear();
+        statsAge = 1e9f; // read the numbers again now
         scroll = 0.0f;
         scrollVelocity = 0.0f;
     }
@@ -565,7 +625,10 @@ void UI::drawHeader(Library& library, Area a, bool input) {
             onlineOpen && searchText[0] != '\0') {
             startOnlineSearch(online.snapshot().source);
         }
-        if (ImGui::IsItemActivated()) syncOpen = false;
+        if (ImGui::IsItemActivated()) {
+            syncOpen = false;
+            statsOpen = false;
+        }
         ImGui::PopStyleColor();
         ImGui::PopFont();
     }
@@ -940,7 +1003,7 @@ void UI::drawSync(Area a, bool input) {
 
     // --- what it does
     float y = a.y + 100;
-    const char* lines[] = { "Copies songs and lyrics that are missing", "on the phone or on the PC (crimmusic) to", "the other side. Nothing gets replaced." };
+    const char* lines[] = { "Copies songs and lyrics that are missing", "on the phone or on the PC (crimmusic) to", "the other side. Nothing gets replaced.", "Your listening stats get added together too." };
     for (const char* line : lines) {
         drawText(dl, fontRegular, 15.0f, a.x + side + 4, y, col(palette::subtle), line);
         y += 21;
@@ -961,7 +1024,14 @@ void UI::drawSync(Area a, bool input) {
     if (busy) icon::spinner(dl, gx + 11, by, 22.0f, labelColour);
     else icon::sync(dl, gx + 11, by, 22.0f, labelColour);
     drawText(dl, fontSemiBold, 17.0f, gx + 30, by - 10, labelColour, label);
-    if (input && !busy && tapped(button)) sync.start(online.server());
+    if (input && !busy && tapped(button)) {
+        // Save first, so the PC gets the newest numbers.
+        if (stats != nullptr) {
+            stats->save();
+            sync.start(online.server(), stats->folder(), stats->device());
+        }
+        else sync.start(online.server(), {}, "");
+    }
 
     // --- progress / result
     y = button.y + button.h + 28;
@@ -999,7 +1069,164 @@ void UI::drawSync(Area a, bool input) {
             if (snap.lyricsReceived > 0) centred(fontRegular, 15.0f, palette::subtle, "Got lyrics for " + count(snap.lyricsReceived, "song", "songs"));
             if (snap.failed > 0) centred(fontRegular, 15.0f, palette::bright, count(snap.failed, "file", "files") + " failed, try again");
         }
+        if (snap.statsShared) centred(fontRegular, 15.0f, palette::subtle, "Stats added together with the PC");
+        else if (!snap.statsError.empty()) centred(fontRegular, 15.0f, palette::bright, snap.statsError);
     }
+}
+
+// ------------------------------------------------------------------ stats screen
+void UI::drawStats(Area a, bool input) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float side = 16.0f;
+
+    // Reading the files every frame would be wasteful; every 2 seconds is plenty.
+    statsAge += ImGui::GetIO().DeltaTime;
+    if (statsAge > 2.0f && stats != nullptr) {
+        statsSummary = stats->summary();
+        statsAge = 0.0f;
+    }
+    const StatsSummary& sum = statsSummary;
+
+    // --- top bar
+    Area back{ a.x, a.y, 130, 40 };
+    bool backHeld = input && touch.down && !touch.moved && back.contains(touch.startX, touch.startY);
+    ImU32 backColour = col(backHeld ? palette::pink : palette::crimson);
+    icon::chevronLeft(dl, a.x + side + 8, a.y + 20, 22.0f, backColour);
+    drawText(dl, fontSemiBold, 16.0f, a.x + side + 22, a.y + 11, backColour, "Library");
+    const char* title = "Your stats";
+    drawText(dl, fontSemiBold, 14.0f, a.x + a.w - side - textWidth(fontSemiBold, 14.0f, title), a.y + 13, col(palette::subtle), title);
+    if (input && tapped(back)) {
+        statsOpen = false;
+        scroll = 0.0f;
+        return;
+    }
+
+    Area list{ a.x, a.y + 44, a.w, a.h - 44 };
+    updateScroll(list, statsHeight, input);
+    dl->PushClipRect(ImVec2(list.x, list.y), ImVec2(list.x + list.w, list.y + list.h), true);
+    float top = list.y - scroll;
+    float y = top + 4;
+    float left = a.x + side;
+    float width = a.w - side * 2;
+
+    if (sum.seconds < 1.0) {
+        drawEmpty(list, "No stats yet", "Play some music, and how much you\nlisten will show up here");
+        dl->PopClipRect();
+        statsHeight = 0.0f;
+        return;
+    }
+
+    // --- the big number
+    float heroH = 132;
+    dl->AddRectFilledMultiColor(ImVec2(left, y), ImVec2(left + width, y + heroH),
+                                col(palette::blood), col(palette::crimson), col(palette::bright), col(palette::blood));
+    drawText(dl, fontSemiBold, 15.0f, left + 18, y + 16, col(palette::text, 0.85f), "You listened for");
+    std::string total = formatDuration(sum.seconds);
+    drawText(dl, fontBold, 40.0f, left + 18, y + 38, col(palette::text), total.c_str());
+    std::string devices;
+    for (std::size_t i = 0; i < sum.devices.size(); i++) devices += (i ? " + " : "") + sum.devices[i];
+    std::string since = "since " + formatDate(sum.since) + " \xC2\xB7 " + devices;
+    drawText(dl, fontRegular, 14.0f, left + 18, y + 94, col(palette::text, 0.85f),
+             fitText(fontRegular, 14.0f, since, width - 36).c_str());
+    y += heroH + 14;
+
+    // --- tiles, two per row
+    struct Tile { std::string value; const char* label; };
+    std::vector<Tile> tiles = {
+        { std::to_string(sum.sessions), "sessions" },
+        { formatDuration(sum.averageSession), "average session" },
+        { formatDuration(sum.longestSession), "longest session" },
+        { std::to_string(sum.plays), "songs played" },
+        { std::to_string(sum.fullPlays), "played to the end" },
+        { std::to_string(sum.skips), "skipped" },
+        { std::to_string(sum.songsHeard), "different songs" },
+        { std::to_string(sum.artistsHeard), "artists" },
+        { std::to_string(sum.daysListened), sum.daysListened == 1 ? "day with music" : "days with music" },
+        { std::to_string(sum.longestStreak), sum.longestStreak == 1 ? "day streak" : "days in a row (best)" },
+    };
+    float gap = 10;
+    float tileW = (width - gap) / 2;
+    float tileH = 70;
+    for (std::size_t i = 0; i < tiles.size(); i++) {
+        float tx = left + (i % 2) * (tileW + gap);
+        float ty = y + (i / 2) * (tileH + gap);
+        dl->AddRectFilled(ImVec2(tx, ty), ImVec2(tx + tileW, ty + tileH), col(palette::surface), 14.0f);
+        drawText(dl, fontBold, 24.0f, tx + 14, ty + 10, col(palette::text), fitText(fontBold, 24.0f, tiles[i].value, tileW - 28).c_str());
+        drawText(dl, fontRegular, 13.0f, tx + 14, ty + 44, col(palette::subtle), tiles[i].label);
+    }
+    y += ((tiles.size() + 1) / 2) * (tileH + gap) + 10;
+
+    // --- top lists
+    auto heading = [&](const char* text) {
+        drawText(dl, fontBold, 20.0f, left, y, col(palette::text), text);
+        y += 32;
+    };
+    auto ranking = [&](const char* name, const std::vector<StatsSummary::Entry>& entries, auto detail) {
+        if (entries.empty()) return;
+        heading(name);
+        for (std::size_t i = 0; i < entries.size(); i++) {
+            const StatsSummary::Entry& e = entries[i];
+            std::string rank = std::to_string(i + 1);
+            drawText(dl, fontBold, 18.0f, left + 12 - textWidth(fontBold, 18.0f, rank.c_str()) / 2, y + 8, col(i == 0 ? palette::crimson : palette::muted), rank.c_str());
+            std::string line2 = detail(e);
+            drawText(dl, fontSemiBold, 16.0f, left + 34, y, col(palette::text), fitText(fontSemiBold, 16.0f, e.name, width - 34).c_str());
+            drawText(dl, fontRegular, 13.0f, left + 34, y + 21, col(palette::subtle), fitText(fontRegular, 13.0f, line2, width - 34).c_str());
+            y += 46;
+        }
+        y += 14;
+    };
+    auto times = [](int n, const char* one, const char* many) { return std::to_string(n) + " " + (n == 1 ? one : many); };
+    ranking("Top songs", sum.topSongs, [&](const StatsSummary::Entry& e) {
+        return (e.detail.empty() ? std::string() : e.detail + " \xC2\xB7 ") + times(e.plays, "play", "plays") + " \xC2\xB7 " + formatDuration(e.seconds);
+    });
+    ranking("Top artists", sum.topArtists, [&](const StatsSummary::Entry& e) {
+        return formatDuration(e.seconds) + " \xC2\xB7 " + times(e.plays, "play", "plays");
+    });
+    ranking("Played to the end most", sum.mostFinished, [&](const StatsSummary::Entry& e) {
+        return (e.detail.empty() ? std::string() : e.detail + " \xC2\xB7 ") + times(e.fullPlays, "time", "times");
+    });
+    ranking("Skipped most", sum.mostSkipped, [&](const StatsSummary::Entry& e) {
+        return (e.detail.empty() ? std::string() : e.detail + " \xC2\xB7 ") + times(e.skips, "skip", "skips");
+    });
+
+    // --- when you listen: a bar per hour of the day
+    heading("When you listen");
+    float chartH = 90;
+    double most = *std::max_element(sum.hours.begin(), sum.hours.end());
+    float barGap = 3;
+    float barW = (width - barGap * 23) / 24;
+    for (int h = 0; h < 24; h++) {
+        float bx = left + h * (barW + barGap);
+        float bh = most > 0 ? static_cast<float>(sum.hours[h] / most) * chartH : 0.0f;
+        dl->AddRectFilled(ImVec2(bx, y), ImVec2(bx + barW, y + chartH), col(palette::surface), 2.0f);
+        if (bh > 0) dl->AddRectFilled(ImVec2(bx, y + chartH - bh), ImVec2(bx + barW, y + chartH), col(h == sum.topHour ? palette::bright : palette::crimson), 2.0f);
+    }
+    y += chartH + 4;
+    for (int h : { 0, 6, 12, 18 }) {
+        char label[8];
+        std::snprintf(label, sizeof(label), "%02d:00", h);
+        drawText(dl, fontRegular, 12.0f, left + h * (barW + barGap), y, col(palette::muted), label);
+    }
+    y += 26;
+
+    static const char* weekdays[] = { "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday" };
+    auto fact = [&](const std::string& label, const std::string& value) {
+        drawText(dl, fontRegular, 15.0f, left, y, col(palette::subtle), label.c_str());
+        std::string shown = fitText(fontSemiBold, 15.0f, value, width * 0.55f);
+        drawText(dl, fontSemiBold, 15.0f, left + width - textWidth(fontSemiBold, 15.0f, shown.c_str()), y, col(palette::text), shown.c_str());
+        y += 28;
+    };
+    if (sum.topHour >= 0) {
+        char hour[32];
+        std::snprintf(hour, sizeof(hour), "%02d:00 - %02d:00", sum.topHour, (sum.topHour + 1) % 24);
+        fact("Favourite hour", hour);
+    }
+    if (sum.topWeekday >= 0) fact("Favourite day", weekdays[sum.topWeekday]);
+    if (!sum.topDay.empty()) fact("Biggest day", formatDay(sum.topDay) + " (" + formatDuration(sum.topDaySeconds) + ")");
+    y += 10;
+
+    dl->PopClipRect();
+    statsHeight = y - top;
 }
 
 void UI::drawMiniPlayer(Player& player, Library& library, Area a, bool input) {

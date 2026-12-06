@@ -10,7 +10,7 @@ Sync::~Sync() {
     if (thread.joinable()) thread.join();
 }
 
-void Sync::start(const std::string& server) {
+void Sync::start(const std::string& server, const std::filesystem::path& statsFolder, const std::string& device) {
     std::lock_guard<std::mutex> lock(mutex);
     if (shared.state == SyncState::Checking || shared.state == SyncState::Copying) return;
     shared = SyncSnapshot{};
@@ -21,7 +21,7 @@ void Sync::start(const std::string& server) {
     }
     shared.state = SyncState::Checking;
     if (thread.joinable()) thread.join();
-    thread = std::thread(&Sync::worker, this, server);
+    thread = std::thread(&Sync::worker, this, server, statsFolder, device);
 }
 
 bool Sync::busy() {
@@ -88,13 +88,67 @@ static std::string stemOf(const std::string& name) {
     return name.substr(0, name.size() - 4); // ".mp3" and ".lrc" are both 4 long
 }
 
-void Sync::worker(std::string server) {
+// Device ids are made by Stats (like "iphone-4f2a91"); only allow that shape,
+// since they become file names.
+static bool plainId(const std::string& id) {
+    if (id.empty() || id.size() > 48 || id == "mine") return false;
+    for (char c : id) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// Sends this phone's stats file to the PC and saves a copy of every other
+// device's stats next to it. Each device only replaces its own file, so the
+// stats screen can add them together without counting anything twice.
+void Sync::syncStats(const std::string& server, const std::filesystem::path& statsFolder, const std::string& device) {
+    auto statsFail = [this](const std::string& why) {
+        std::lock_guard<std::mutex> lock(mutex);
+        shared.statsError = why;
+    };
+    if (statsFolder.empty() || !plainId(device)) return statsFail("No stats to send yet");
+
+    std::string answer;
+    int code = platform::httpPostFile(server + "/stats", { {"device", device} }, statsFolder / "mine.json", answer, 30);
+    if (code == 404) return statsFail("Restart crimserver on the PC to sync stats");
+    if (code != 200) return statsFail("The PC didn't take the stats: " + answer);
+
+    std::string body;
+    if (platform::httpGet(server + "/stats", {}, body, 30) != 200) return statsFail("Couldn't get the PC's stats");
+    try {
+        for (const nlohmann::json& entry : nlohmann::json::parse(body)) {
+            std::string id = entry.value("device", "");
+            if (!plainId(id) || id == device) continue;
+            // write + rename, so the stats screen never reads half a file
+            std::filesystem::path target = statsFolder / (id + ".json");
+            std::filesystem::path partial = statsFolder / ("." + id + ".json.part");
+            {
+                std::ofstream out(partial);
+                out << entry.dump();
+                if (!out) continue;
+            }
+            std::error_code error;
+            std::filesystem::rename(partial, target, error);
+        }
+    }
+    catch (const std::exception&) {
+        return statsFail("The PC sent strange stats");
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    shared.statsShared = true;
+}
+
+void Sync::worker(std::string server, std::filesystem::path statsFolder, std::string device) {
     // --- 1. what does the PC have?
     std::string body;
     int status = platform::httpGet(server + "/library", {}, body, 30);
     if (status == 0) return fail("Can't reach the server. Is crimserver running?");
     if (status == 404) return fail("crimserver is too old, restart it on the PC");
     if (status != 200) return fail("Server error: " + body);
+
+    // (stats are small, so they go first)
+    syncStats(server, statsFolder, device);
 
     std::set<std::string> pc;
     try {

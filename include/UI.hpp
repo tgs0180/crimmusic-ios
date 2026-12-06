@@ -6,6 +6,7 @@
 #include "CoverCache.hpp"
 #include "Lyrics.hpp"
 #include "Online.hpp"
+#include "Stats.hpp"
 #include "Sync.hpp"
 #include "Track.hpp"
 
@@ -45,6 +46,8 @@ class UI {
 
         bool inBackground() const { return background; }
         bool takeRescanRequest();
+        // The stats the stats screen shows and Sync sends to the PC.
+        void setStats(Stats& s) { stats = &s; }
         void showToast(const std::string& message);
 
     private:
@@ -98,6 +101,14 @@ class UI {
         bool syncOpen = false;
         SyncState lastSyncState = SyncState::Idle;
         void drawSync(Area a, bool input);
+
+        // listening stats ("wrapped")
+        Stats* stats = nullptr;
+        bool statsOpen = false;
+        StatsSummary statsSummary;
+        float statsAge = 0.0f;      // seconds since statsSummary was made
+        float statsHeight = 0.0f;   // height of everything on the stats screen (for scrolling)
+        void drawStats(Area a, bool input);
 
         std::string toast;
         float toastTime = 0.0f;

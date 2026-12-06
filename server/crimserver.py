@@ -14,11 +14,18 @@ And to sync the phone with desktop crimmusic's music folder:
     POST /upload?name=<file name> -> saves the request body as a new file
                                      (never replaces a file that's already there)
 
+And to add up listening stats (see include/Stats.hpp):
+
+    GET  /stats                   -> JSON list of every device's stats
+    POST /stats?device=<id>       -> saves the phone's own stats (replaces
+                                     its older copy, never anyone else's)
+
 Run it with:  python3 server/crimserver.py        (default port 8765)
 Only uses the Python standard library, plus the yt-dlp and ffmpeg programs.
 Anyone on your home network can use it while it runs.
 """
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -29,6 +36,11 @@ from urllib.parse import parse_qs, urlparse
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 SYNC_TYPES = (".mp3", ".lrc")
 MAX_UPLOAD = 300 * 1024 * 1024  # 300 MB, far more than any song
+MAX_STATS = 20 * 1024 * 1024    # stats files are small; this is plenty
+# Desktop crimmusic keeps its own stats in mine.json here; the phones' copies
+# are saved next to it as <device>.json.
+STATS_FOLDER = Path.home() / ".local" / "share" / "crimmusic" / "stats"
+DEVICE_ID = re.compile(r"[a-z0-9-]{1,48}")
 
 
 def music_folder():
@@ -58,6 +70,44 @@ def library():
         if entry.is_file() and entry.name.lower().endswith(SYNC_TYPES) and not entry.name.startswith("."):
             files.append({"name": entry.name, "size": entry.stat().st_size})
     return files
+
+
+def all_stats():
+    result = []
+    if not STATS_FOLDER.is_dir():
+        return result
+    for entry in sorted(STATS_FOLDER.glob("*.json")):
+        try:
+            data = json.loads(entry.read_text())
+        except (OSError, ValueError):
+            continue  # a broken file: skip it
+        if isinstance(data, dict) and data.get("device"):
+            result.append(data)
+    return result
+
+
+def save_stats(device, body):
+    """Saves one device's stats. Returns an error message, or None if it worked."""
+    if not DEVICE_ID.fullmatch(device) or device == "mine":
+        return "bad device"
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return "not json"
+    if not isinstance(data, dict) or data.get("device") != device:
+        return "device doesn't match"
+    # Never let a phone replace the PC's own stats.
+    mine = STATS_FOLDER / "mine.json"
+    try:
+        if json.loads(mine.read_text()).get("device") == device:
+            return "that's the PC's id"
+    except (OSError, ValueError, AttributeError):
+        pass
+    STATS_FOLDER.mkdir(parents=True, exist_ok=True)
+    partial = STATS_FOLDER / f".{device}.json.part"
+    partial.write_bytes(body)
+    partial.replace(STATS_FOLDER / f"{device}.json")
+    return None
 
 
 def search(query, source):
@@ -120,6 +170,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not url.startswith(("https://", "http://")):
                     return self.send_error_text(400, "bad url")
                 self.send(200, download(url), "audio/mpeg")
+            elif address.path == "/stats":
+                self.send(200, json.dumps(all_stats()).encode(), "application/json")
             elif address.path == "/library":
                 self.send(200, json.dumps(library()).encode(), "application/json")
             elif address.path == "/file":
@@ -137,6 +189,16 @@ class Handler(BaseHTTPRequestHandler):
         address = urlparse(self.path)
         params = {key: values[0] for key, values in parse_qs(address.query).items()}
         try:
+            if address.path == "/stats":
+                length = int(self.headers.get("Content-Length") or -1)
+                if length < 0 or length > MAX_STATS:
+                    return self.send_error_text(400, "bad size")
+                data = self.rfile.read(length)
+                problem = save_stats(params.get("device", ""), data)
+                if problem:
+                    return self.send_error_text(400, problem)
+                print("stats from:", params.get("device"))
+                return self.send(200, b"ok", "text/plain")
             if address.path != "/upload":
                 return self.send_error_text(404, "not found")
             path = sync_path(params.get("name", ""))
